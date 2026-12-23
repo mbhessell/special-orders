@@ -8,7 +8,6 @@
     site: "febdistributing365.sharepoint.com:/sites/PristineSpecialOrders",
     lists: { accounts: "baed8fad-89d9-4462-93df-caf317c1d463", products: "5f5b99a8-46f7-46dc-936f-77a9f3dfae54", orders: "d1705b46-6f32-4e97-b834-0babea675f4d", devices: "7bf3a290-3936-4ee5-aee7-e0b3e64c5f35" },
     deviceUrl: "https://default0c07cc35444246a2a2b1a250d653b9.2f.environment.api.powerplatform.com:443/powerautomate/automations/direct/cu/11/workflows/fe8756f0a67144308fa3597e77ab55fd/triggers/manual/paths/invoke?api-version=1&sp=%2Ftriggers%2Fmanual%2Frun&sv=1.0&sig=1i9awuqKe9z7Y-iVOZ1ojP54_B6-bgcwkLth7JWtx2E",
-    people: [["Matthew Hessell", "mbhessell@febdistributing.com"], ["Rod McCormick", "rmccormick@pristinebev.com"], ["Monica Britt", "mbritt@febdistributing.com"], ["Jeffrey Bertucci", "jbertucci@febdistributing.com"], ["Brian Drennan", "brian@capitalcitybev.com"], ["Jackson Drennan", "jack@capitalcitybev.com"], ["Ryland Bertucci", "RylandB@febdistributing.com"]],
     scopes: ["Sites.ReadWrite.All"],
     tax: 0.07
   };
@@ -42,6 +41,7 @@
     }
     return out;
   }
+  const productsPath = () => L(CFG.lists.products) + "?$top=999&$expand=fields($select=Title,ProductCode,Size,CasePrice,Supplier,Active)";
   const L = id => "/sites/" + siteId + "/lists/" + id + "/items";
 
   /* ---------- data ---------- */
@@ -51,11 +51,14 @@
     siteId = (await graph("/sites/" + CFG.site + "?$select=id")).id;
     const [a, p] = await Promise.all([
       graph(L(CFG.lists.accounts) + "?$top=999&$filter=fields/Status eq 'Active'&$expand=fields($select=Title,PermitHolder,PermitNumber,RetailerId,LocationName,Address,City,County,Route,Phone)"),
-      graph(L(CFG.lists.products) + "?$top=999&$expand=fields($select=Title,ProductCode,Size,CasePrice,Supplier,Active)")
+      graph(productsPath())
     ]);
     ACCTS = a.map(i => { const f = i.fields; return { id: i.id, dba: f.Title || "", holder: f.PermitHolder || "", permit: f.PermitNumber || "", retailer: f.RetailerId || "", loc: f.LocationName || "", addr: f.Address || "", city: f.City || "", county: f.County || "", route: f.Route || "", phone: f.Phone || "",
       k: [key(f.Title), key(f.LocationName), key(f.PermitHolder)], kp: key(f.PermitNumber), kr: key(f.RetailerId), kc: key(f.City) }; });
-    PRODS = p.map(i => i.fields).filter(f => f.Active !== false).map(f => ({ code: String(f.ProductCode || ""), name: f.Title || "", size: f.Size || "", price: Number(f.CasePrice) || 0, supplier: f.Supplier || "" }))
+    PRODS = toProducts(p);
+  }
+  function toProducts(p) {
+    return p.map(i => i.fields).filter(f => f.Active !== false).map(f => ({ code: String(f.ProductCode || ""), name: f.Title || "", size: f.Size || "", price: Number(f.CasePrice) || 0, supplier: f.Supplier || "" }))
       .sort((x, y) => x.name.localeCompare(y.name));
   }
 
@@ -134,40 +137,116 @@
     $("#sub").textContent = money(sub); $("#tax").textContent = money(tax); $("#tot").textContent = money(sub + tax);
     validate();
   }
-  function validate() { $("#submit").disabled = !(ACCT && LINES.some(l => l.p && l.cases > 0)); }
+  function validate() { if (PENDING || BUSY) return; $("#submit").disabled = !(ACCT && LINES.some(l => l.p && l.cases > 0)); }
   function resetForm() {
     ACCT = null; LINES = [{}];
     $("#acctQ").value = ""; $("#acct").className = "acct empty"; $("#acct").textContent = "No account selected."; $("#acctExtra").hidden = true; $("#phone").value = ""; $("#auth").value = "";
     renderLines();
   }
 
+  /* ---------- saving ----------
+     An order keeps one Order ID from the first Submit until every line is saved. It is remembered on this device, so
+     after an error, a reload or a Microsoft sign-in, only the missing lines are sent. A retry asks SharePoint which
+     lines arrived first, because a save can succeed even when the reply is lost. */
+  const PEND_KEY = "so_pending";
+  let PENDING = null, BUSY = false;
+  const pendGet = () => { try { return JSON.parse(localStorage.getItem(PEND_KEY) || "null"); } catch (e) { return null; } };
+  const pendSet = p => { try { p ? localStorage.setItem(PEND_KEY, JSON.stringify(p)) : localStorage.removeItem(PEND_KEY); } catch (e) {} };
+  const sig = (code, cases) => String(code) + "|" + Number(cases);
+
+  // Uses the current price list, not the one loaded when the page was opened. true = nothing changed.
+  async function pricesCurrent(lines) {
+    PRODS = toProducts(await graph(productsPath()));
+    const notes = [];
+    lines.forEach(l => {
+      const now = PRODS.find(p => p.code === l.p.code && p.size === l.p.size) || PRODS.find(p => p.code === l.p.code);
+      if (!now) { notes.push(l.p.name + " is no longer available and was removed"); LINES.splice(LINES.indexOf(l), 1); return; }
+      if (r2(now.price) !== r2(l.p.price)) notes.push(l.p.name + " is now " + money(now.price) + " (was " + money(l.p.price) + ")");
+      l.p = now;
+    });
+    if (!notes.length) return true;
+    if (!LINES.length) LINES.push({});
+    renderLines();
+    status("Nothing was saved yet. The price list changed: " + notes.map(esc).join("; ") + ". Check the new total, then press Submit again.", true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return false;
+  }
+
+  async function markArrived(o) {
+    const rows = (await graph(L(CFG.lists.orders) + "?$top=999&$filter=fields/Title eq '" + o.orderId + "'&$expand=fields($select=Title,PermitNumber,ProductCode,Cases)"))
+      .map(i => i.fields).filter(f => f.Title === o.orderId && String(f.PermitNumber || "") === String(o.acct.permit || ""));
+    const have = {};
+    rows.forEach(f => { const k = sig(f.ProductCode, f.Cases); have[k] = (have[k] || 0) + 1; });
+    o.lines.filter(l => l.saved).forEach(l => { have[sig(l.code, l.cases)]--; });
+    o.lines.filter(l => !l.saved).forEach(l => { const k = sig(l.code, l.cases); if (have[k] > 0) { l.saved = true; have[k]--; } });
+    pendSet(o);
+  }
+
+  function lockForm(on) {
+    $("#vNew").querySelectorAll("input, .x, #addLine").forEach(e => { e.disabled = on; });
+    $("#submit").textContent = on ? "Finish saving this order" : "Submit order";
+    if (on) $("#submit").disabled = false;
+  }
+  function showUnfinished(why) {
+    const o = PENDING, done = o.lines.filter(l => l.saved).length;
+    lockForm(true);
+    status("Order " + esc(o.orderId) + " for " + esc(o.acct.dba || o.acct.holder) + " isn't finished" + (why ? " (" + esc(why) + ")" : "") + ". " + done + " of " + o.lines.length +
+      " products are confirmed saved. Press <b>Finish saving this order</b>. It only sends what's missing. <button class=\"linkbtn\" id=\"dropPending\">Stop this order</button>", true);
+    $("#dropPending").onclick = () => {
+      if (!confirm("Stop saving this order? Products already saved stay under This week's orders, where you can remove them.")) return;
+      PENDING = null; pendSet(null); lockForm(false); resetForm(); tab("week");
+      status("Stopped. Check This week's orders for anything already saved under " + esc(o.orderId) + ".");
+    };
+  }
+  function restorePending() {
+    const o = pendGet();
+    if (!o || !o.orderId || !o.acct || !Array.isArray(o.lines) || o.user !== account.username) return;
+    pickAccount(o.acct); $("#phone").value = o.phone; $("#auth").value = o.auth;
+    LINES = o.lines.map(l => ({ cases: l.cases, p: { code: l.code, name: l.name, size: l.size, price: l.price } }));
+    renderLines(); PENDING = o; showUnfinished();
+  }
+
   async function submit() {
+    if (BUSY) return;
+    BUSY = true;
     const btn = $("#submit"); btn.disabled = true; btn.textContent = "Saving…";
-    const lines = LINES.filter(l => l.p && l.cases > 0);
-    const now = new Date(), p2 = n => String(n).padStart(2, "0");
-    const who = account.name || account.username || "";
-    const initials = (who.match(/\b[A-Za-z]/g) || []).join("").toUpperCase().slice(0, 3) || "X";
-    const orderId = "SO-" + String(now.getFullYear()).slice(2) + p2(now.getMonth() + 1) + p2(now.getDate()) + "-" + p2(now.getHours()) + p2(now.getMinutes()) + p2(now.getSeconds()) + "-" + initials;
-    const orderDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12).toISOString();
-    const phone = $("#phone").value.trim(), auth = $("#auth").value.trim();
     try {
-      for (const l of lines) {
+      const retry = !!PENDING;
+      if (!retry) {
+        if (!(await pricesCurrent(LINES.filter(l => l.p && l.cases > 0)))) return;
+        const now = new Date(), p2 = n => String(n).padStart(2, "0");
+        const who = account.name || account.username || "";
+        const initials = (who.match(/\b[A-Za-z]/g) || []).join("").toUpperCase().slice(0, 3) || "X";
+        PENDING = {
+          orderId: "SO-" + String(now.getFullYear()).slice(2) + p2(now.getMonth() + 1) + p2(now.getDate()) + "-" + p2(now.getHours()) + p2(now.getMinutes()) + p2(now.getSeconds()) + "-" + initials,
+          orderDate: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12).toISOString(),
+          who, user: account.username, acct: ACCT, phone: $("#phone").value.trim(), auth: $("#auth").value.trim(),
+          lines: LINES.filter(l => l.p && l.cases > 0).map(l => ({ code: l.p.code, name: l.p.name, size: l.p.size, price: l.p.price, cases: l.cases, saved: false }))
+        };
+        pendSet(PENDING); lockForm(true); btn.disabled = true; btn.textContent = "Saving…";
+      }
+      const o = PENDING, a = o.acct;
+      if (retry) await markArrived(o);
+      for (const l of o.lines) {
+        if (l.saved) continue;
         await graph(L(CFG.lists.orders), { method: "POST", body: { fields: {
-          Title: orderId, OrderDate: orderDate, EnteredBy: who, PermitHolder: ACCT.holder, DBAName: ACCT.dba, PermitNumber: ACCT.permit, RetailerId: ACCT.retailer,
-          Address: ACCT.addr, City: ACCT.city, County: ACCT.county, Route: ACCT.route, Phone: phone, AuthCode: auth,
-          ProductCode: l.p.code, BrandName: l.p.name, Size: l.p.size, Cases: l.cases, CasePrice: l.p.price, LineTotal: r2(l.p.price * l.cases), Sent: false } } });
+          Title: o.orderId, OrderDate: o.orderDate, EnteredBy: o.who, PermitHolder: a.holder, DBAName: a.dba, PermitNumber: a.permit, RetailerId: a.retailer,
+          Address: a.addr, City: a.city, County: a.county, Route: a.route, Phone: o.phone, AuthCode: o.auth,
+          ProductCode: l.code, BrandName: l.name, Size: l.size, Cases: l.cases, CasePrice: l.price, LineTotal: r2(l.price * l.cases), Sent: false } } });
+        l.saved = true; pendSet(o);
       }
-      if (phone && phone !== ACCT.phone) {
-        try { await graph(L(CFG.lists.accounts) + "/" + ACCT.id + "/fields", { method: "PATCH", body: { Phone: phone } }); ACCT.phone = phone; } catch (e) { /* phone save is a nice-to-have */ }
-      }
-      const name = ACCT.dba || ACCT.holder;
+      PENDING = null; pendSet(null); lockForm(false);
       resetForm();
-      status("Order " + esc(orderId) + " saved for " + esc(name) + " (" + lines.length + " product" + (lines.length > 1 ? "s" : "") + "). It goes out in Friday's email.", false, true);
+      status("Order " + esc(o.orderId) + " saved for " + esc(a.dba || a.holder) + " (" + o.lines.length + " product" + (o.lines.length > 1 ? "s" : "") + "). It goes out in Friday's email.", false, true);
       window.scrollTo({ top: 0, behavior: "smooth" });
+      if (o.phone && o.phone !== a.phone) {
+        try { await graph(L(CFG.lists.accounts) + "/" + a.id + "/fields", { method: "PATCH", body: { Phone: o.phone } }); const live = ACCTS.find(x => x.id === a.id); if (live) live.phone = o.phone; } catch (e) { /* phone save is a nice-to-have */ }
+      }
     } catch (e) {
       if (e.message === "redirecting") return;
-      status("The order didn't save (" + esc(e.message) + "). Nothing was lost on this screen. Try Submit again.", true);
-    } finally { btn.textContent = "Submit order"; validate(); }
+      if (PENDING) { showUnfinished(e.message); window.scrollTo({ top: 0, behavior: "smooth" }); }
+      else status("Nothing was saved (" + esc(e.message) + "). Your order is still on this screen. Try Submit again.", true);
+    } finally { BUSY = false; if (!PENDING) { btn.textContent = "Submit order"; validate(); } }
   }
 
   /* ---------- this week's (unsent) orders ---------- */
@@ -255,7 +334,7 @@
   }
 
   /* ---------- Phones tab (owners only: the Devices list is owner-only) ---------- */
-  let canAdmin = false;
+  let canAdmin = false, PEOPLE = [];
   async function checkAdmin() {
     try { await graph("/sites/" + siteId + "/lists/" + CFG.lists.devices + "?$select=id"); canAdmin = true; } catch (e) { canAdmin = false; }
     $("#tPhones").hidden = !canAdmin;
@@ -270,6 +349,8 @@
       rows.forEach(r => { if (r.DeviceStatus === "Pending" && r.CodeExpires && new Date(r.CodeExpires).getTime() < now) r.DeviceStatus = "Expired"; });
       const order = { Active: 0, Pending: 1, Expired: 2, Revoked: 3 };
       rows.sort((a, b) => (order[a.DeviceStatus] - order[b.DeviceStatus]) || String(a.PersonName).localeCompare(String(b.PersonName)));
+      PEOPLE = [...new Map(rows.filter(r => r.PersonName && r.Email).map(r => [r.Email.toLowerCase(), [r.PersonName, r.Email]])).values()];
+      $("#people").innerHTML = PEOPLE.map(p => '<option value="' + esc(p[0]) + '">').join("");
       if (!rows.length) { $("#phones").innerHTML = '<p class="muted">No phones yet. Issue a code above.</p>'; return; }
       $("#phones").innerHTML = '<table class="tbl"><thead><tr><th>Person</th><th>Status</th><th>Phone</th><th>Registered</th><th>Last used</th><th></th></tr></thead><tbody>' +
         rows.map(r => "<tr><td><b>" + esc(r.PersonName || r.Title) + '</b><br><small class="muted">' + esc(r.Email) + '</small></td><td><span class="pill ' + esc(r.DeviceStatus) + '">' + esc(r.DeviceStatus) +
@@ -327,8 +408,7 @@
     $("#submit").onclick = submit;
     $("#tNew").onclick = () => tab("new"); $("#tWeek").onclick = () => tab("week"); $("#tPhones").onclick = () => tab("phones");
     $("#issueBtn").onclick = () => issueCode(); $("#reloadPhones").onclick = loadPhones;
-    $("#people").innerHTML = CFG.people.map(p => '<option value="' + esc(p[0]) + '">').join("");
-    $("#pName").onchange = () => { const m = CFG.people.find(p => p[0].toLowerCase() === $("#pName").value.trim().toLowerCase()); if (m && !$("#pEmail").value) $("#pEmail").value = m[1]; };
+    $("#pName").onchange = () => { const m = PEOPLE.find(p => p[0].toLowerCase() === $("#pName").value.trim().toLowerCase()); if (m && !$("#pEmail").value) $("#pEmail").value = m[1]; };
     $("#reloadWeek").onclick = loadWeek;
     $("#signout").onclick = () => msalApp.logoutRedirect({ account });
     resetForm();
@@ -354,7 +434,7 @@
     }
     try {
       await loadData(); wire(); checkAdmin();
-      $("#who").textContent = account.name || account.username; showOnly("main"); status("");
+      $("#who").textContent = account.name || account.username; showOnly("main"); status(""); restorePending();
     } catch (e) {
       if (e.message === "redirecting") return;
       if (e.message === "noaccess") return status("You're signed in, but you don't have access to the Pristine Special Orders site. Ask Matthew Hessell to add you.", true);
